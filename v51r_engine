@@ -1,0 +1,466 @@
+
+"""
+V5.1-R Experimental Engine 0.2
+基础大小球概率计算引擎
+
+说明：
+1. 本程序是独立实验版，不代表完整原版 V5.1。
+2. 使用独立泊松分布。
+3. 球队 lambda 目前由使用者提供，不自动采集数据。
+4. 原版55项指标及正式权重尚未完整恢复。
+5. Dixon-Coles、双变量泊松暂未启用。
+"""
+
+from dataclasses import dataclass, asdict
+from math import exp, factorial
+from typing import Optional
+import json
+
+
+VERSION = "V5.1-R Experimental 0.2"
+
+SUPPORTED_COMPETITIONS = {
+    "英超",
+    "西甲",
+    "德甲",
+    "意甲",
+    "法甲",
+    "欧冠",
+    "欧联",
+}
+
+TOLERANCE = 1e-10
+MAX_GOALS = 10
+
+
+@dataclass
+class MatchInput:
+    home_team: str
+    away_team: str
+    competition: str
+    kickoff: str
+    data_cutoff: str
+
+    lambda_home: float
+    lambda_away: float
+
+    over25_odds: Optional[float] = None
+    under25_odds: Optional[float] = None
+
+    over30_odds: Optional[float] = None
+    under30_odds: Optional[float] = None
+
+    def validate(self):
+        if not self.home_team.strip():
+            raise ValueError("主队名称不能为空")
+
+        if not self.away_team.strip():
+            raise ValueError("客队名称不能为空")
+
+        if self.competition not in SUPPORTED_COMPETITIONS:
+            raise ValueError(
+                f"不支持的赛事：{self.competition}"
+            )
+
+        if self.lambda_home <= 0:
+            raise ValueError("主队 lambda 必须大于0")
+
+        if self.lambda_away <= 0:
+            raise ValueError("客队 lambda 必须大于0")
+
+        odds_pairs = [
+            (self.over25_odds, self.under25_odds, "2.5"),
+            (self.over30_odds, self.under30_odds, "3.0"),
+        ]
+
+        for over_odds, under_odds, label in odds_pairs:
+            if (over_odds is None) != (under_odds is None):
+                raise ValueError(
+                    f"{label}盘口必须同时提供大小两边赔率"
+                )
+
+            for odds in (over_odds, under_odds):
+                if odds is not None and odds <= 1:
+                    raise ValueError("十进制赔率必须大于1")
+
+
+def poisson_pmf(k: int, lam: float) -> float:
+    """泊松分布单点概率。"""
+    if k < 0:
+        return 0.0
+
+    if lam <= 0:
+        raise ValueError("lambda 必须大于0")
+
+    return exp(-lam) * (lam ** k) / factorial(k)
+
+
+def poisson_cdf(k: int, lam: float) -> float:
+    """泊松分布累计概率 P(X<=k)。"""
+    if k < 0:
+        return 0.0
+
+    return sum(
+        poisson_pmf(i, lam)
+        for i in range(k + 1)
+    )
+
+
+def remove_vig_two_way(
+    over_odds: float,
+    under_odds: float
+) -> dict:
+    """
+    两项赔率去水。
+
+    对3.0盘口，去水结果仅表示
+    非走水结果条件下的归一化概率，
+    不能当作完整三结果概率。
+    """
+    if over_odds <= 1 or under_odds <= 1:
+        raise ValueError("赔率必须大于1")
+
+    raw_over = 1.0 / over_odds
+    raw_under = 1.0 / under_odds
+
+    total = raw_over + raw_under
+
+    return {
+        "raw_over_probability": raw_over,
+        "raw_under_probability": raw_under,
+        "over_probability": raw_over / total,
+        "under_probability": raw_under / total,
+        "overround": total - 1.0,
+    }
+
+
+def ev_two_way(probability: float, odds: float) -> float:
+    """无走水的单注净收益期望，以本金为1。"""
+    return probability * (odds - 1.0) - (1.0 - probability)
+
+
+def ev_with_push(
+    win_probability: float,
+    lose_probability: float,
+    odds: float
+) -> float:
+    """有走水盘口的净收益期望，以本金为1。"""
+    return win_probability * (odds - 1.0) - lose_probability
+
+
+def fair_odds_two_way(probability: float) -> float:
+    if probability <= 0:
+        return float("inf")
+
+    return 1.0 / probability
+
+
+def fair_odds_with_push(
+    win_probability: float,
+    lose_probability: float
+) -> float:
+    """
+    有走水盘口的公平赔率。
+
+    走水时退还本金，因此：
+    公平赔率 = 1 + 输球概率 / 赢球概率
+    """
+    if win_probability <= 0:
+        return float("inf")
+
+    return 1.0 + lose_probability / win_probability
+
+
+def calculate_goal_probabilities(
+    lambda_home: float,
+    lambda_away: float
+) -> dict:
+    """计算大小球解析概率。"""
+
+    total_lambda = lambda_home + lambda_away
+
+    under25 = poisson_cdf(2, total_lambda)
+    over25 = 1.0 - under25
+
+    under30_win = poisson_cdf(2, total_lambda)
+    push30 = poisson_pmf(3, total_lambda)
+    over30_win = 1.0 - poisson_cdf(3, total_lambda)
+
+    return {
+        "lambda_home": lambda_home,
+        "lambda_away": lambda_away,
+        "lambda_total": total_lambda,
+
+        "over25": over25,
+        "under25": under25,
+
+        "over30_win": over30_win,
+        "push30": push30,
+        "under30_win": under30_win,
+    }
+
+
+def build_score_matrix(
+    lambda_home: float,
+    lambda_away: float,
+    max_goals: int = MAX_GOALS
+) -> dict:
+    """
+    枚举双方0至max_goals的比分概率。
+
+    同时计算矩阵未覆盖的尾部概率。
+    """
+
+    matrix = []
+    matrix_total = 0.0
+
+    over25 = 0.0
+    under25 = 0.0
+
+    over30_win = 0.0
+    push30 = 0.0
+    under30_win = 0.0
+
+    for home_goals in range(max_goals + 1):
+        home_probability = poisson_pmf(
+            home_goals,
+            lambda_home
+        )
+
+        for away_goals in range(max_goals + 1):
+            away_probability = poisson_pmf(
+                away_goals,
+                lambda_away
+            )
+
+            probability = (
+                home_probability * away_probability
+            )
+
+            total_goals = home_goals + away_goals
+
+            matrix_total += probability
+
+            matrix.append({
+                "score": f"{home_goals}:{away_goals}",
+                "probability": probability,
+            })
+
+            if total_goals >= 3:
+                over25 += probability
+            else:
+                under25 += probability
+
+            if total_goals >= 4:
+                over30_win += probability
+            elif total_goals == 3:
+                push30 += probability
+            else:
+                under30_win += probability
+
+    tail_probability = max(0.0, 1.0 - matrix_total)
+
+    return {
+        "matrix": matrix,
+        "matrix_total": matrix_total,
+        "tail_probability": tail_probability,
+
+        "over25": over25,
+        "under25": under25,
+
+        "over30_win": over30_win,
+        "push30": push30,
+        "under30_win": under30_win,
+    }
+
+
+def mathematical_audit(
+    analytic: dict,
+    matrix: dict
+) -> dict:
+    """解析公式与比分矩阵交叉审计。"""
+
+    errors = []
+
+    sum25 = analytic["over25"] + analytic["under25"]
+
+    sum30 = (
+        analytic["over30_win"]
+        + analytic["push30"]
+        + analytic["under30_win"]
+    )
+
+    matrix_sum = (
+        matrix["matrix_total"]
+        + matrix["tail_probability"]
+    )
+
+    if abs(sum25 - 1.0) > TOLERANCE:
+        errors.append("大小2.5概率合计不等于100%")
+
+    if abs(sum30 - 1.0) > TOLERANCE:
+        errors.append("大小3.0三结果概率合计不等于100%")
+
+    if abs(matrix_sum - 1.0) > TOLERANCE:
+        errors.append("比分矩阵与尾部概率合计不等于100%")
+
+    comparisons = {}
+
+    for key in (
+        "over25",
+        "under25",
+        "over30_win",
+        "push30",
+        "under30_win",
+    ):
+        difference = abs(
+            analytic[key] - matrix[key]
+        )
+
+        comparisons[key] = difference
+
+        if difference > matrix["tail_probability"] + TOLERANCE:
+            errors.append(
+                f"{key}解析概率与矩阵差异超过尾部概率"
+            )
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "probability_25_sum": sum25,
+        "probability_30_sum": sum30,
+        "matrix_plus_tail": matrix_sum,
+        "tail_probability": matrix["tail_probability"],
+        "comparison_differences": comparisons,
+    }
+
+
+def calculate(match: MatchInput) -> dict:
+    """统一计算入口。"""
+
+    match.validate()
+
+    analytic = calculate_goal_probabilities(
+        match.lambda_home,
+        match.lambda_away
+    )
+
+    matrix = build_score_matrix(
+        match.lambda_home,
+        match.lambda_away
+    )
+
+    audit = mathematical_audit(
+        analytic,
+        matrix
+    )
+
+    markets = {}
+
+    if match.over25_odds is not None:
+        markets["2.5"] = {
+            "no_vig": remove_vig_two_way(
+                match.over25_odds,
+                match.under25_odds
+            ),
+            "over_ev": ev_two_way(
+                analytic["over25"],
+                match.over25_odds
+            ),
+            "under_ev": ev_two_way(
+                analytic["under25"],
+                match.under25_odds
+            ),
+            "over_fair_odds": fair_odds_two_way(
+                analytic["over25"]
+            ),
+            "under_fair_odds": fair_odds_two_way(
+                analytic["under25"]
+            ),
+        }
+
+    if match.over30_odds is not None:
+        markets["3.0"] = {
+            "no_vig_conditional_on_no_push":
+                remove_vig_two_way(
+                    match.over30_odds,
+                    match.under30_odds
+                ),
+
+            "over_ev": ev_with_push(
+                analytic["over30_win"],
+                analytic["under30_win"],
+                match.over30_odds
+            ),
+
+            "under_ev": ev_with_push(
+                analytic["under30_win"],
+                analytic["over30_win"],
+                match.under30_odds
+            ),
+
+            "over_fair_odds": fair_odds_with_push(
+                analytic["over30_win"],
+                analytic["under30_win"]
+            ),
+
+            "under_fair_odds": fair_odds_with_push(
+                analytic["under30_win"],
+                analytic["over30_win"]
+            ),
+
+            "push_probability": analytic["push30"],
+        }
+
+    return {
+        "version": VERSION,
+        "model_type": "Independent Poisson baseline",
+
+        "match": asdict(match),
+
+        "probabilities": analytic,
+
+        "score_matrix": matrix["matrix"],
+        "matrix_total": matrix["matrix_total"],
+        "tail_probability": matrix["tail_probability"],
+
+        "markets": markets,
+        "mathematical_audit": audit,
+
+        "model_status": {
+            "original_55_indicators": "not fully restored",
+            "automatic_data_collection": "not implemented",
+            "automatic_lambda_estimation": "not implemented",
+            "dixon_coles": "not activated",
+            "bivariate_poisson": "not activated",
+            "500_match_validation": "not completed",
+        },
+    }
+
+
+if __name__ == "__main__":
+
+    # 以下仅为程序运行演示，不是真实比赛预测。
+    demo = MatchInput(
+        home_team="演示主队",
+        away_team="演示客队",
+        competition="英超",
+        kickoff="演示时间",
+        data_cutoff="演示数据截止时间",
+        lambda_home=1.50,
+        lambda_away=1.10,
+        over25_odds=1.90,
+        under25_odds=1.95,
+        over30_odds=2.20,
+        under30_odds=1.70,
+    )
+
+    result = calculate(demo)
+
+    print(
+        json.dumps(
+            result,
+            ensure_ascii=False,
+            indent=2
+        )
+    )
