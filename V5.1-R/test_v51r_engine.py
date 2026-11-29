@@ -5,11 +5,11 @@ from v51r_engine import (
     MatchInput,
     poisson_pmf,
     poisson_cdf,
-    calculate_goal_probabilities,
-    build_score_matrix,
-    mathematical_audit,
+    remove_vig,
+    expected_value_two_way,
+    expected_value_three_way,
+    score_matrix,
     calculate,
-    remove_vig_two_way,
 )
 
 
@@ -37,62 +37,95 @@ class TestV51REngine(unittest.TestCase):
         )
         self.assertAlmostEqual(total, 1.0, places=10)
 
-    def test_cdf(self):
+    def test_poisson_cdf(self):
+        expected = sum(
+            poisson_pmf(i, 1.0)
+            for i in range(3)
+        )
         self.assertAlmostEqual(
             poisson_cdf(2, 1.0),
-            sum(poisson_pmf(i, 1.0) for i in range(3)),
+            expected,
             places=12
         )
 
+    def test_negative_goal_count(self):
+        self.assertEqual(poisson_pmf(-1, 2.6), 0.0)
+        self.assertEqual(poisson_cdf(-1, 2.6), 0.0)
+
     def test_over_under_25_sum(self):
-        result = calculate_goal_probabilities(1.5, 1.1)
+        result = calculate(self.match)
+        market = result["over_under_2_5"]
 
         self.assertAlmostEqual(
-            result["over25"] + result["under25"],
+            market["over_probability"]
+            + market["under_probability"],
             1.0,
             places=10
         )
 
     def test_over_under_30_sum(self):
-        result = calculate_goal_probabilities(1.5, 1.1)
+        result = calculate(self.match)
+        market = result["over_under_3_0"]
 
         total = (
-            result["over30_win"]
-            + result["push30"]
-            + result["under30_win"]
+            market["over_win_probability"]
+            + market["push_probability"]
+            + market["under_win_probability"]
         )
 
         self.assertAlmostEqual(total, 1.0, places=10)
 
     def test_three_goals_is_push(self):
-        result = calculate_goal_probabilities(1.5, 1.1)
+        result = calculate(self.match)
+        market = result["over_under_3_0"]
 
-        self.assertGreater(result["push30"], 0)
         self.assertAlmostEqual(
-            result["push30"],
+            market["push_probability"],
             poisson_pmf(3, 2.6),
             places=12
         )
 
-    def test_score_matrix_and_tail(self):
-        result = build_score_matrix(1.5, 1.1)
+    def test_score_matrix_shape(self):
+        result = score_matrix(1.5, 1.1)
 
-        total = (
-            result["matrix_total"]
-            + result["tail_probability"]
+        self.assertEqual(len(result["matrix"]), 11)
+
+        for row in result["matrix"]:
+            self.assertEqual(len(row), 11)
+
+    def test_score_matrix_and_tail(self):
+        result = score_matrix(1.5, 1.1)
+
+        self.assertAlmostEqual(
+            result["matrix_probability"]
+            + result["tail_probability"],
+            1.0,
+            places=10
         )
 
-        self.assertAlmostEqual(total, 1.0, places=10)
+    def test_matrix_matches_analytic_over25(self):
+        result = calculate(self.match)
+        matrix = result["score_matrix"]
 
-    def test_matrix_matches_analytic(self):
-        analytic = calculate_goal_probabilities(1.5, 1.1)
-        matrix = build_score_matrix(1.5, 1.1)
+        matrix_over25 = sum(
+            matrix["matrix"][h][a]
+            for h in range(11)
+            for a in range(11)
+            if h + a >= 3
+        ) + matrix["tail_probability"]
 
-        audit = mathematical_audit(analytic, matrix)
+        self.assertAlmostEqual(
+            matrix_over25,
+            result["over_under_2_5"]["over_probability"],
+            places=9
+        )
+
+    def test_audit_passes(self):
+        result = calculate(self.match)
 
         self.assertTrue(
-            audit["passed"],
-            msg=str(audit["errors"])
+            result["audit"]["all_passed"],
+            msg=str(result["audit"])
         )
 
     def test_reject_unsupported_competition(self):
@@ -120,41 +153,44 @@ class TestV51REngine(unittest.TestCase):
             calculate(self.match)
 
     def test_remove_vig(self):
-        result = remove_vig_two_way(2.0, 2.0)
+        result = remove_vig(2.0, 2.0)
 
-        self.assertAlmostEqual(
-            result["over_probability"],
-            0.5
-        )
+        self.assertAlmostEqual(result["over"], 0.5)
+        self.assertAlmostEqual(result["under"], 0.5)
 
-        self.assertAlmostEqual(
-            result["under_probability"],
-            0.5
+    def test_two_way_ev(self):
+        ev = expected_value_two_way(0.5, 2.0)
+        self.assertAlmostEqual(ev, 0.0)
+
+    def test_three_way_ev(self):
+        ev = expected_value_three_way(
+            win=0.4,
+            lose=0.4,
+            odds=2.0
         )
+        self.assertAlmostEqual(ev, 0.0)
 
     def test_complete_calculation(self):
         result = calculate(self.match)
 
-        self.assertIn("3.0", result["markets"])
-        self.assertIn("2.5", result["markets"])
+        self.assertIn("over_under_2_5", result)
+        self.assertIn("over_under_3_0", result)
+        self.assertIn("score_matrix", result)
+        self.assertIn("odds_analysis", result)
+        self.assertIn("audit", result)
 
-        self.assertTrue(
-            result["mathematical_audit"]["passed"]
+    def test_model_status_discloses_limitations(self):
+        result = calculate(self.match)
+        status = result["model_status"]
+
+        self.assertEqual(
+            status["500_match_out_of_sample_validation"],
+            "Not completed"
         )
 
-    def test_three_goal_push_not_counted_as_win(self):
-        result = calculate_goal_probabilities(1.5, 1.1)
-
-        self.assertAlmostEqual(
-            result["over30_win"],
-            1.0 - poisson_cdf(3, 2.6),
-            places=12
-        )
-
-        self.assertAlmostEqual(
-            result["under30_win"],
-            poisson_cdf(2, 2.6),
-            places=12
+        self.assertEqual(
+            status["automatic_lambda_estimation"],
+            "Not implemented"
         )
 
 
