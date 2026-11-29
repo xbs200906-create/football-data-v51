@@ -1,22 +1,20 @@
 
 """
-V5.1-R Experimental 0.2
+V5.1-R Experimental 0.3
 Football Over/Under Probability Engine
 
-说明：
-1. 本程序是独立泊松分布实验基线。
-2. 不代表原版V5.1的完整55项指标模型。
-3. 不自动采集比赛数据，也不自动估算lambda。
-4. lambda必须由经过核验的数据分析提供。
-5. 尚未完成500场样本外验证，不代表已验证盈利。
+独立泊松实验基线。
+不代表原版V5.1完整55项指标模型。
+不自动采集比赛数据，不自动估算lambda。
+尚未完成500场样本外验证。
 """
 
-from dataclasses import dataclass, asdict
-from math import exp, factorial, isclose
+from dataclasses import dataclass
+from math import exp, factorial, isclose, isfinite
 from typing import Optional
 
 
-VERSION = "V5.1-R Experimental 0.2"
+VERSION = "V5.1-R Experimental 0.3"
 
 ALLOWED_COMPETITIONS = {
     "英超",
@@ -44,14 +42,37 @@ class MatchInput:
     under30_odds: Optional[float] = None
 
 
+def validate_number(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name}不能是布尔值")
+
+    try:
+        valid = isfinite(value)
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+
+    if not valid:
+        raise ValueError(f"{name}必须是有限数值")
+
+
 def validate_match(match: MatchInput):
     if match.competition not in ALLOWED_COMPETITIONS:
-        raise ValueError(
-            f"不支持的赛事：{match.competition}"
-        )
+        raise ValueError(f"不支持的赛事：{match.competition}")
 
-    if not match.home_team or not match.away_team:
-        raise ValueError("主队和客队名称不能为空")
+    if not isinstance(match.home_team, str) or not match.home_team.strip():
+        raise ValueError("主队名称不能为空")
+
+    if not isinstance(match.away_team, str) or not match.away_team.strip():
+        raise ValueError("客队名称不能为空")
+
+    if not isinstance(match.kickoff, str) or not match.kickoff.strip():
+        raise ValueError("比赛时间不能为空")
+
+    if not isinstance(match.data_cutoff, str) or not match.data_cutoff.strip():
+        raise ValueError("数据截止时间不能为空")
+
+    validate_number(match.lambda_home, "主队lambda")
+    validate_number(match.lambda_away, "客队lambda")
 
     if match.lambda_home <= 0 or match.lambda_away <= 0:
         raise ValueError("lambda必须大于0")
@@ -68,20 +89,38 @@ def validate_match(match: MatchInput):
             )
 
         if over_odds is not None:
+            validate_number(over_odds, f"{label}大球赔率")
+            validate_number(under_odds, f"{label}小球赔率")
+
             if over_odds <= 1 or under_odds <= 1:
                 raise ValueError("赔率必须大于1")
 
 
-def poisson_pmf(k: int, lam: float) -> float:
-    if k < 0:
-        return 0.0
+def validate_lambda(lam):
+    validate_number(lam, "lambda")
+
     if lam < 0:
         raise ValueError("lambda不能小于0")
+
+
+def poisson_pmf(k: int, lam: float) -> float:
+    validate_lambda(lam)
+
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise ValueError("进球数必须是整数")
+
+    if k < 0:
+        return 0.0
 
     return exp(-lam) * (lam ** k) / factorial(k)
 
 
 def poisson_cdf(k: int, lam: float) -> float:
+    validate_lambda(lam)
+
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise ValueError("进球数必须是整数")
+
     if k < 0:
         return 0.0
 
@@ -92,6 +131,12 @@ def poisson_cdf(k: int, lam: float) -> float:
 
 
 def remove_vig(over_odds: float, under_odds: float):
+    validate_number(over_odds, "大球赔率")
+    validate_number(under_odds, "小球赔率")
+
+    if over_odds <= 1 or under_odds <= 1:
+        raise ValueError("赔率必须大于1")
+
     over_raw = 1.0 / over_odds
     under_raw = 1.0 / under_odds
     total = over_raw + under_raw
@@ -104,15 +149,39 @@ def remove_vig(over_odds: float, under_odds: float):
 
 
 def expected_value_two_way(probability: float, odds: float):
+    validate_number(probability, "概率")
+    validate_number(odds, "赔率")
+
+    if not 0 <= probability <= 1:
+        raise ValueError("概率必须在0至1之间")
+
+    if odds <= 1:
+        raise ValueError("赔率必须大于1")
+
     return probability * (odds - 1.0) - (1.0 - probability)
 
 
 def expected_value_three_way(win: float, lose: float, odds: float):
-    # 走水不盈利也不亏损
+    validate_number(win, "全赢概率")
+    validate_number(lose, "全输概率")
+    validate_number(odds, "赔率")
+
+    if not 0 <= win <= 1 or not 0 <= lose <= 1:
+        raise ValueError("概率必须在0至1之间")
+
+    if win + lose > 1.0 + 1e-10:
+        raise ValueError("全赢与全输概率之和不能超过1")
+
+    if odds <= 1:
+        raise ValueError("赔率必须大于1")
+
     return win * (odds - 1.0) - lose
 
 
 def score_matrix(lambda_home: float, lambda_away: float):
+    validate_lambda(lambda_home)
+    validate_lambda(lambda_away)
+
     matrix = []
 
     for home_goals in range(11):
@@ -133,6 +202,9 @@ def score_matrix(lambda_home: float, lambda_away: float):
 
     tail_probability = 1.0 - matrix_probability
 
+    if tail_probability < 0 and abs(tail_probability) < 1e-12:
+        tail_probability = 0.0
+
     return {
         "matrix": matrix,
         "matrix_probability": matrix_probability,
@@ -145,12 +217,11 @@ def calculate(match: MatchInput):
 
     lambda_total = match.lambda_home + match.lambda_away
 
-    # 2.5盘口：总进球0、1、2为小球
+    # 大小2.5
     under25 = poisson_cdf(2, lambda_total)
     over25 = 1.0 - under25
 
-    # 3.0盘口：0、1、2球小球全赢；
-    # 3球走水；4球及以上大球全赢
+    # 大小3.0
     under30_win = poisson_cdf(2, lambda_total)
     push30 = poisson_pmf(3, lambda_total)
     over30_win = 1.0 - poisson_cdf(3, lambda_total)
@@ -249,6 +320,13 @@ def calculate(match: MatchInput):
     matrix_total = matrix_result["matrix_probability"]
     tail = matrix_result["tail_probability"]
 
+    matrix_over25 = sum(
+        matrix_result["matrix"][h][a]
+        for h in range(11)
+        for a in range(11)
+        if h + a >= 3
+    ) + tail
+
     audit = {
         "over_under_2_5_sum_is_1": isclose(
             over25 + under25, 1.0, abs_tol=1e-10
@@ -264,27 +342,36 @@ def calculate(match: MatchInput):
             abs_tol=1e-10,
         ),
         "matrix_matches_analytic_2_5": isclose(
-            sum(
-                matrix_result["matrix"][h][a]
-                for h in range(11)
-                for a in range(11)
-                if h + a >= 3
-            ) + (
-                1.0 - matrix_total
-            ),
+            matrix_over25,
             over25,
             abs_tol=1e-9,
+        ),
+        "probabilities_are_nonnegative": all(
+            p >= -1e-12
+            for p in (
+                over25,
+                under25,
+                over30_win,
+                push30,
+                under30_win,
+                matrix_total,
+                tail,
+            )
         ),
     }
 
     audit["all_passed"] = all(audit.values())
     result["audit"] = audit
 
+    if not audit["all_passed"]:
+        raise ArithmeticError(
+            f"数学审计未通过：{audit}"
+        )
+
     return result
 
 
 if __name__ == "__main__":
-    # 以下仅用于演示程序运行，不是真实比赛预测
     demo = MatchInput(
         home_team="演示主队",
         away_team="演示客队",
